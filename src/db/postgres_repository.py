@@ -824,10 +824,20 @@ class PostgresRepository:
         with self.db.session() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT * FROM alt_text_versions WHERE image_id = %s ORDER BY version_number DESC LIMIT 1;",
-                    (image_id,)
+                    """
+                    SELECT * FROM alt_text_versions
+                    WHERE image_id = %s AND status = 'success' AND TRIM(COALESCE(text, '')) != ''
+                    ORDER BY version_number DESC LIMIT 1;
+                    """,
+                    (image_id,),
                 )
                 row = cur.fetchone()
+                if not row:
+                    cur.execute(
+                        "SELECT * FROM alt_text_versions WHERE image_id = %s ORDER BY version_number DESC LIMIT 1;",
+                        (image_id,),
+                    )
+                    row = cur.fetchone()
                 if not row:
                     return None
                 data = dict(row)
@@ -3603,3 +3613,158 @@ class PostgresRepository:
                     "DELETE FROM user_doc_preferences WHERE user_id = %s;",
                     (uid,),
                 )
+
+    # ============================================================
+    # User System Prompts
+    # ============================================================
+
+    def list_user_system_prompts(self, user_id: str) -> List[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        if not uid:
+            return []
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM user_system_prompts WHERE user_id = %s ORDER BY created_at ASC;",
+                    (uid,),
+                )
+                rows = cur.fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["is_active"] = bool(d.get("is_active"))
+            d["created_at"] = _to_iso(d.get("created_at"))
+            d["updated_at"] = _to_iso(d.get("updated_at"))
+            out.append(d)
+        return out
+
+    def get_active_user_system_prompt(self, user_id: str) -> Optional[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        if not uid:
+            return None
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM user_system_prompts WHERE user_id = %s AND is_active = TRUE LIMIT 1;",
+                    (uid,),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["is_active"] = True
+        d["created_at"] = _to_iso(d.get("created_at"))
+        d["updated_at"] = _to_iso(d.get("updated_at"))
+        return d
+
+    def create_user_system_prompt(
+        self,
+        prompt_id: str,
+        user_id: str,
+        name: str,
+        prompt_text: str,
+        is_active: bool = False,
+    ) -> Dict[str, Any]:
+        uid = (user_id or "").strip()
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                if is_active:
+                    cur.execute(
+                        "UPDATE user_system_prompts SET is_active = FALSE, updated_at = %s WHERE user_id = %s;",
+                        (now, uid),
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO user_system_prompts (id, user_id, name, prompt_text, is_active, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *;
+                    """,
+                    (prompt_id, uid, name, prompt_text, bool(is_active), now, now),
+                )
+                row = cur.fetchone()
+        d = dict(row)
+        d["is_active"] = bool(d.get("is_active"))
+        d["created_at"] = _to_iso(d.get("created_at"))
+        d["updated_at"] = _to_iso(d.get("updated_at"))
+        return d
+
+    def update_user_system_prompt(
+        self,
+        prompt_id: str,
+        user_id: str,
+        name: Optional[str] = None,
+        prompt_text: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        fields = []
+        values: List[Any] = []
+        if name is not None:
+            fields.append("name = %s")
+            values.append(name)
+        if prompt_text is not None:
+            fields.append("prompt_text = %s")
+            values.append(prompt_text)
+        if not fields:
+            return None
+        now = utc_now_iso()
+        fields.append("updated_at = %s")
+        values.extend([now, prompt_id, uid])
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE user_system_prompts SET {', '.join(fields)} WHERE id = %s AND user_id = %s RETURNING *;",
+                    tuple(values),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["is_active"] = bool(d.get("is_active"))
+        d["created_at"] = _to_iso(d.get("created_at"))
+        d["updated_at"] = _to_iso(d.get("updated_at"))
+        return d
+
+    def set_active_user_system_prompt(self, user_id: str, prompt_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        if not uid:
+            return None
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                if prompt_id and prompt_id != "default":
+                    cur.execute(
+                        "SELECT id FROM user_system_prompts WHERE id = %s AND user_id = %s;",
+                        (prompt_id, uid),
+                    )
+                    if not cur.fetchone():
+                        return None
+                    cur.execute(
+                        "UPDATE user_system_prompts SET is_active = FALSE, updated_at = %s WHERE user_id = %s;",
+                        (now, uid),
+                    )
+                    cur.execute(
+                        "UPDATE user_system_prompts SET is_active = TRUE, updated_at = %s WHERE id = %s AND user_id = %s RETURNING *;",
+                        (now, prompt_id, uid),
+                    )
+                    row = cur.fetchone()
+                    d = dict(row)
+                    d["is_active"] = True
+                    d["created_at"] = _to_iso(d.get("created_at"))
+                    d["updated_at"] = _to_iso(d.get("updated_at"))
+                    return d
+                cur.execute(
+                    "UPDATE user_system_prompts SET is_active = FALSE, updated_at = %s WHERE user_id = %s;",
+                    (now, uid),
+                )
+        return None
+
+    def delete_user_system_prompt(self, prompt_id: str, user_id: str) -> bool:
+        uid = (user_id or "").strip()
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM user_system_prompts WHERE id = %s AND user_id = %s;",
+                    (prompt_id, uid),
+                )
+                return cur.rowcount == 1

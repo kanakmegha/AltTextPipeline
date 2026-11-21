@@ -224,6 +224,47 @@
         </div>
       </div>
     </section>
+
+    <!-- Settings -> AI System Prompts -->
+    <section id="systemPromptsRoot" class="doc-designer-panel" aria-label="Settings — AI System Prompts" style="margin-top: 20px;">
+      <div class="panel">
+        <div class="designer-header-row">
+          <div>
+            <h2 class="panel-title" style="margin-bottom: 4px;">AI System Prompts</h2>
+            <p class="panel-subtitle" style="margin: 0;">Define custom system prompts and choose which prompt is active for all alt-text generation and AI revisions.</p>
+          </div>
+          <div class="designer-save-bar">
+            <span id="systemPromptActiveBadge" class="designer-save-badge">Active: Built-in Default</span>
+          </div>
+        </div>
+
+        <div id="systemPromptFeedback" style="display: none; margin-bottom: 12px; font-size: 13px; font-weight: 600;"></div>
+
+        <div id="systemPromptsList" style="margin-bottom: 16px;"></div>
+
+        <div class="designer-step-card">
+          <h3 id="systemPromptFormTitle" class="designer-step-title" style="margin-bottom: 10px;">Create New System Prompt</h3>
+          <div class="designer-field-group">
+            <label for="systemPromptNameInput">Prompt Name</label>
+            <input id="systemPromptNameInput" class="designer-input" type="text" maxlength="120" placeholder="e.g. Concise Academic STEM" />
+          </div>
+          <div class="designer-field-group">
+            <label for="systemPromptTextInput">System Prompt Instructions</label>
+            <textarea id="systemPromptTextInput" class="designer-textarea" rows="5" maxlength="8000" placeholder="Enter the system instructions sent to the AI model..."></textarea>
+          </div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer;">
+              <input id="systemPromptActivateCheckbox" type="checkbox" checked />
+              <span>Set as active immediately</span>
+            </label>
+            <div style="display: flex; gap: 8px;">
+              <button id="systemPromptCancelEditBtn" type="button" class="btn-secondary btn-sm" style="display: none;">Cancel Edit</button>
+              <button id="systemPromptSaveBtn" type="button" class="btn-primary btn-sm">Save System Prompt</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <script src="/static/api-client.js"></script>

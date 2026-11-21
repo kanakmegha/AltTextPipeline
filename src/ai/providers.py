@@ -9,6 +9,7 @@ import abc
 import base64
 import json
 import logging
+import random
 import time
 import re
 from typing import Optional, Dict, Any
@@ -50,6 +51,28 @@ def redact_secrets(text: str, token: Optional[str]) -> str:
     text = re.sub(r'hf_[a-zA-Z0-9]{20,}', '[REDACTED_HF_TOKEN]', text)
     text = re.sub(r'Bearer\s+[a-zA-Z0-9_\-\.]+', 'Bearer [REDACTED_TOKEN]', text)
     return text
+
+
+def _parse_retry_after(headers: Any) -> Optional[float]:
+    """Parse numeric Retry-After header seconds if present, clamped to [0.5, 30.0]."""
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return max(0.5, min(30.0, val))
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_backoff_seconds(attempt: int, retry_after: Optional[float] = None) -> float:
+    """Bounded exponential backoff with jitter, respecting Retry-After when larger."""
+    exp_backoff = min(15.0, 1.0 * (2 ** max(0, attempt - 1))) * random.uniform(0.8, 1.2)
+    if retry_after is not None:
+        return min(30.0, max(retry_after, exp_backoff))
+    return exp_backoff
 
 
 class AIProvider(abc.ABC):
@@ -100,6 +123,7 @@ class HuggingFaceInferenceProvider(AIProvider):
                 language=request.language,
                 status="failed",
                 error_message="Hugging Face token (HF_TOKEN) is not configured or is invalid.",
+                error_category="invalid_credentials",
                 assembled_prompt="",
                 prompt_hash=request.prompt_hash,
             )
@@ -113,6 +137,7 @@ class HuggingFaceInferenceProvider(AIProvider):
             figure_metadata=request.figure_metadata,
             revision_instruction=request.revision_instruction,
             prior_draft=request.prior_draft,
+            system_prompt_override=request.system_prompt_override,
         )
 
         # 2. Encode image as base64 data URI
@@ -227,29 +252,118 @@ class HuggingFaceInferenceProvider(AIProvider):
 
                 # Check status code
                 if resp.status_code == 200:
-                    data = resp.json()
-                    choices = data.get("choices", [])
-                    if not choices:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        logger.warning(
+                            "AI response JSON parse failed: provider=%s, model=%s, http_status=%d, "
+                            "prompt_length=%d, validation_failure_reason=malformed_json",
+                            self.provider_name,
+                            self.model_name,
+                            resp.status_code,
+                            len(user_content_text),
+                        )
                         return GenerationResult(
                             draft_text="",
                             provider=self.provider_name,
                             model=self.model_name,
                             language=request.language,
                             status="failed",
-                            error_message="API returned empty choices list.",
+                            error_message="AI provider returned malformed JSON response.",
                             duration_seconds=duration,
                             assembled_prompt=user_content_text,
                             prompt_hash=prompt_hash,
                         )
 
-                    message = choices[0].get("message", {})
-                    content = message.get("content") or ""
+                    response_type = type(data).__name__
+                    if not isinstance(data, dict):
+                        logger.warning(
+                            "AI response structure invalid: provider=%s, model=%s, http_status=%d, "
+                            "response_type=%s, prompt_length=%d, validation_failure_reason=non_dict_payload",
+                            self.provider_name,
+                            self.model_name,
+                            resp.status_code,
+                            response_type,
+                            len(user_content_text),
+                        )
+                        return GenerationResult(
+                            draft_text="",
+                            provider=self.provider_name,
+                            model=self.model_name,
+                            language=request.language,
+                            status="failed",
+                            error_message=f"Unexpected AI response format ({response_type}).",
+                            error_category="malformed_response",
+                            duration_seconds=duration,
+                            assembled_prompt=user_content_text,
+                            prompt_hash=prompt_hash,
+                        )
+
+                    choices = data.get("choices", [])
+                    if not isinstance(choices, list) or not choices:
+                        logger.warning(
+                            "AI response missing choices: provider=%s, model=%s, http_status=%d, "
+                            "response_type=%s, prompt_length=%d, output_length=0, attempt=%d/%d, "
+                            "validation_failure_reason=empty_choices",
+                            self.provider_name,
+                            self.model_name,
+                            resp.status_code,
+                            response_type,
+                            len(user_content_text),
+                            attempts,
+                            max_retries + 1,
+                        )
+                        last_error = "API returned empty choices list."
+                        last_category = "empty_response"
+                        if attempts <= max_retries:
+                            backoff = _compute_backoff_seconds(attempts)
+                            logger.warning(
+                                "Retrying empty choices response: provider=%s, model=%s, attempt=%d/%d, backoff=%.2fs",
+                                self.provider_name,
+                                self.model_name,
+                                attempts,
+                                max_retries + 1,
+                                backoff,
+                            )
+                            time.sleep(backoff)
+                            continue
+                        return GenerationResult(
+                            draft_text="",
+                            provider=self.provider_name,
+                            model=self.model_name,
+                            language=request.language,
+                            status="failed",
+                            error_message=last_error,
+                            error_category=last_category,
+                            duration_seconds=duration,
+                            assembled_prompt=user_content_text,
+                            prompt_hash=prompt_hash,
+                        )
+
+                    first_choice = choices[0] if isinstance(choices[0], dict) else {}
+                    finish_reason = first_choice.get("finish_reason")
+                    message = first_choice.get("message") or {}
+                    if not isinstance(message, dict):
+                        message = {}
+                    raw_content = message.get("content")
+                    if isinstance(raw_content, list):
+                        text_parts = []
+                        for part in raw_content:
+                            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                                text_parts.append(part["text"])
+                            elif isinstance(part, str):
+                                text_parts.append(part)
+                        content = "\n".join(text_parts)
+                    elif isinstance(raw_content, str):
+                        content = raw_content
+                    else:
+                        content = ""
                     # If reasoning model emitted reasoning_content but empty content
-                    if not content and message.get("reasoning_content"):
+                    if not content.strip() and isinstance(message.get("reasoning_content"), str):
                         content = message["reasoning_content"].strip()
 
                     # Extract usage
-                    usage_data = data.get("usage", {})
+                    usage_data = data.get("usage", {}) or {}
                     usage = TokenUsage(
                         input_tokens=usage_data.get("prompt_tokens", 0),
                         output_tokens=usage_data.get("completion_tokens", 0),
@@ -262,19 +376,56 @@ class HuggingFaceInferenceProvider(AIProvider):
                     # Clean and validate response to ensure no prompt echoes or scratchpads
                     cleaned_draft, is_valid, err_msg = clean_alt_text_response(content)
                     if not is_valid:
+                        is_token_limit_empty = finish_reason == "length" and not content.strip()
+                        is_transient_empty = (not content.strip()) and not is_token_limit_empty
                         logger.warning(
-                            "AI output validation failed for project=%s, image=%s: %s",
+                            "AI output validation failed: provider=%s, model=%s, http_status=%d, "
+                            "response_type=%s, finish_reason=%s, prompt_length=%d, output_length=%d, "
+                            "attempt=%d/%d, validation_failure_reason=%s, project=%s, image=%s",
+                            self.provider_name,
+                            self.model_name,
+                            resp.status_code,
+                            response_type,
+                            finish_reason,
+                            len(user_content_text),
+                            len(content),
+                            attempts,
+                            max_retries + 1,
+                            err_msg,
                             request.project_id,
                             request.image_id,
-                            err_msg,
                         )
+                        detail = (
+                            f"{err_msg} (model reached token limit before emitting text)"
+                            if is_token_limit_empty
+                            else err_msg
+                        )
+                        last_error = f"Alt-text response validation failed: {detail}"
+                        last_category = (
+                            "token_limit"
+                            if is_token_limit_empty
+                            else ("empty_response" if not content.strip() else "validation_error")
+                        )
+                        if is_transient_empty and attempts <= max_retries:
+                            backoff = _compute_backoff_seconds(attempts)
+                            logger.warning(
+                                "Retrying transient empty AI output: provider=%s, model=%s, attempt=%d/%d, backoff=%.2fs",
+                                self.provider_name,
+                                self.model_name,
+                                attempts,
+                                max_retries + 1,
+                                backoff,
+                            )
+                            time.sleep(backoff)
+                            continue
                         return GenerationResult(
                             draft_text="",
                             provider=self.provider_name,
                             model=self.model_name,
                             language=request.language,
                             status="failed",
-                            error_message=f"Alt-text response validation failed: {err_msg}",
+                            error_message=last_error,
+                            error_category=last_category,
                             duration_seconds=duration,
                             assembled_prompt=user_content_text,
                             prompt_hash=prompt_hash,
@@ -301,8 +452,13 @@ class HuggingFaceInferenceProvider(AIProvider):
                             f"HTTP 413 Request Entity Too Large: The serialized multimodal request ({payload_size} bytes) "
                             f"exceeded the provider gateway size limit. Please ensure the image is preprocessed or compressed."
                         )
+                        category = "payload_too_large"
+                    elif resp.status_code in {401, 403}:
+                        err_msg = f"HTTP {resp.status_code}: {resp.text}"
+                        category = "invalid_credentials"
                     else:
                         err_msg = f"HTTP {resp.status_code}: {resp.text}"
+                        category = "invalid_request"
 
                     return GenerationResult(
                         draft_text="",
@@ -311,6 +467,7 @@ class HuggingFaceInferenceProvider(AIProvider):
                         language=request.language,
                         status="failed",
                         error_message=redact_secrets(err_msg, self.config.hf_token),
+                        error_category=category,
                         duration_seconds=time.time() - start_time,
                         assembled_prompt=user_content_text,
                         prompt_hash=prompt_hash,
@@ -318,15 +475,53 @@ class HuggingFaceInferenceProvider(AIProvider):
 
                 # Transient failures (429, 500, 502, 503, 504) -> retry if attempts remain
                 last_error = f"HTTP {resp.status_code}: {resp.text}"
+                last_category = "rate_limited" if resp.status_code == 429 else "provider_server_error"
                 if attempts <= max_retries:
-                    time.sleep(1.0 * attempts)
+                    retry_after = _parse_retry_after(getattr(resp, "headers", None))
+                    backoff = _compute_backoff_seconds(attempts, retry_after=retry_after)
+                    logger.warning(
+                        "Retrying transient HTTP %d: provider=%s, model=%s, attempt=%d/%d, retry_after=%s, backoff=%.2fs",
+                        resp.status_code,
+                        self.provider_name,
+                        self.model_name,
+                        attempts,
+                        max_retries + 1,
+                        retry_after,
+                        backoff,
+                    )
+                    time.sleep(backoff)
 
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except httpx.TimeoutException as exc:
                 last_error = f"Network/Timeout error: {str(exc)}"
+                last_category = "timeout"
                 if attempts <= max_retries:
-                    time.sleep(1.0 * attempts)
+                    backoff = _compute_backoff_seconds(attempts)
+                    logger.warning(
+                        "Retrying provider timeout: provider=%s, model=%s, attempt=%d/%d, backoff=%.2fs",
+                        self.provider_name,
+                        self.model_name,
+                        attempts,
+                        max_retries + 1,
+                        backoff,
+                    )
+                    time.sleep(backoff)
+            except httpx.NetworkError as exc:
+                last_error = f"Network/Timeout error: {str(exc)}"
+                last_category = "network_error"
+                if attempts <= max_retries:
+                    backoff = _compute_backoff_seconds(attempts)
+                    logger.warning(
+                        "Retrying provider network error: provider=%s, model=%s, attempt=%d/%d, backoff=%.2fs",
+                        self.provider_name,
+                        self.model_name,
+                        attempts,
+                        max_retries + 1,
+                        backoff,
+                    )
+                    time.sleep(backoff)
             except Exception as exc:
                 last_error = f"Unexpected generation error: {str(exc)}"
+                last_category = "unexpected_error"
                 break
 
         return GenerationResult(
@@ -336,6 +531,7 @@ class HuggingFaceInferenceProvider(AIProvider):
             language=request.language,
             status="failed",
             error_message=redact_secrets(last_error, self.config.hf_token),
+            error_category=locals().get("last_category", "provider_error"),
             duration_seconds=time.time() - start_time,
             assembled_prompt=user_content_text,
             prompt_hash=prompt_hash,

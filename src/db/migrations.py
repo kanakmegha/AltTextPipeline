@@ -441,4 +441,26 @@ def apply_migrations(db: DatabaseConnection) -> int:
             conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (15, now_iso))
             current_version = 15
 
+        # Migration 16: User-level custom system prompts
+        if current_version < 16:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_system_prompts (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    prompt_text TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_user_system_prompts_user_id ON user_system_prompts(user_id);"
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (16, now_iso))
+            current_version = 16
+
     return current_version

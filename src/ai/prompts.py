@@ -125,6 +125,7 @@ class PromptAssembler:
         figure_metadata: Dict[str, Any] = None,
         revision_instruction: Optional[str] = None,
         prior_draft: Optional[str] = None,
+        system_prompt_override: Optional[str] = None,
     ) -> Tuple[str, str, str]:
         """
         Assembles system message and user message.
@@ -148,7 +149,12 @@ class PromptAssembler:
         lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en-GB"])
 
         # 3. System prompt with grounding & language
-        system_prompt = f"{SYSTEM_INSTRUCTION}\n\nLANGUAGE SPECIFICATION:\n{lang_rule}"
+        base_system = (
+            system_prompt_override.strip()
+            if system_prompt_override and system_prompt_override.strip()
+            else SYSTEM_INSTRUCTION
+        )
+        system_prompt = f"{base_system}\n\nLANGUAGE SPECIFICATION:\n{lang_rule}"
 
         # 4. User message assembly with clear contextual separation
         sections = []

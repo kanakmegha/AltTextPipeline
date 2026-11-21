@@ -68,6 +68,8 @@ class AltTextGenerator:
         user_prompt: Optional[str] = None,
         language: Optional[str] = None,
         revision_instruction: Optional[str] = None,
+        user_id: Optional[str] = None,
+        system_prompt_override: Optional[str] = None,
     ) -> Tuple[GenerationResult, Optional[Dict[str, Any]]]:
         """
         Executes alt-text generation for a persisted image asset.
@@ -128,6 +130,17 @@ class AltTextGenerator:
         latest_version = self.repo.get_latest_version(image_id)
         prior_draft_text = latest_version["text"] if latest_version else ""
 
+        # Resolve active user-defined system prompt (if any)
+        active_prompt_id = None
+        resolved_system_prompt = system_prompt_override
+        if not resolved_system_prompt and hasattr(self.repo, "get_active_user_system_prompt"):
+            eff_uid = user_id or project.get("owner_id")
+            if eff_uid:
+                active_sys = self.repo.get_active_user_system_prompt(eff_uid)
+                if active_sys:
+                    resolved_system_prompt = active_sys.get("prompt_text")
+                    active_prompt_id = active_sys.get("id")
+
         # 6. Build GenerationRequest with optimized inference copy
         req = GenerationRequest(
             project_id=project_id,
@@ -144,6 +157,7 @@ class AltTextGenerator:
             prior_draft=prior_draft_text,
             revision_instruction=revision_instruction,
             max_output_tokens=self.config.max_output_tokens,
+            system_prompt_override=resolved_system_prompt,
         )
 
         logger.info(
@@ -222,7 +236,7 @@ class AltTextGenerator:
                 version_number=next_version_num,
                 text=result.draft_text,
                 revision_instruction=revision_instruction,
-                prompt_version_id=None,
+                prompt_version_id=active_prompt_id,
                 provider=result.provider,
                 model=result.model,
                 language=result.language,

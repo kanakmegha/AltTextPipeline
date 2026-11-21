@@ -1416,6 +1416,7 @@ def create_app(
                 user_prompt=user_prompt,
                 language=language,
                 revision_instruction=revision_instruction,
+                user_id=_get_request_user_id(request),
             )
             return {
                 "status": result.status,
@@ -2014,6 +2015,83 @@ def create_app(
             "design_config": get_default_design_config(project_name="Accessibility Review"),
             "is_saved": False,
         }
+
+    # ============================================================
+    # Settings: Custom System Prompts
+    # ============================================================
+
+    @app.get("/api/settings/system-prompts")
+    async def list_user_system_prompts_endpoint(request: Request):
+        from src.ai.prompts import SYSTEM_INSTRUCTION
+        user_id = _get_request_user_id(request)
+        prompts = repo.list_user_system_prompts(user_id) if hasattr(repo, "list_user_system_prompts") else []
+        active = next((p for p in prompts if p.get("is_active")), None)
+        return {
+            "default_prompt": SYSTEM_INSTRUCTION,
+            "prompts": prompts,
+            "active_prompt_id": active["id"] if active else None,
+        }
+
+    @app.post("/api/settings/system-prompts")
+    async def create_user_system_prompt_endpoint(request: Request):
+        user_id = _get_request_user_id(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+        name = str(body.get("name") or "").strip()
+        prompt_text = str(body.get("prompt_text") or "").strip()
+        activate = bool(body.get("activate", False))
+        if not name or len(name) > 120:
+            raise HTTPException(status_code=400, detail="Prompt name is required (max 120 characters).")
+        if not prompt_text or len(prompt_text) > 8000:
+            raise HTTPException(status_code=400, detail="System prompt text is required (max 8000 characters).")
+        prompt_id = f"sysp_{uuid.uuid4().hex[:12]}"
+        created = repo.create_user_system_prompt(
+            prompt_id=prompt_id,
+            user_id=user_id,
+            name=name,
+            prompt_text=prompt_text,
+            is_active=activate,
+        )
+        return {"status": "created", "prompt": created}
+
+    @app.put("/api/settings/system-prompts/{prompt_id}")
+    async def update_user_system_prompt_endpoint(request: Request, prompt_id: str):
+        user_id = _get_request_user_id(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+        name = str(body.get("name") or "").strip()
+        prompt_text = str(body.get("prompt_text") or "").strip()
+        if not name or len(name) > 120:
+            raise HTTPException(status_code=400, detail="Prompt name is required (max 120 characters).")
+        if not prompt_text or len(prompt_text) > 8000:
+            raise HTTPException(status_code=400, detail="System prompt text is required (max 8000 characters).")
+        updated = repo.update_user_system_prompt(prompt_id, user_id, name=name, prompt_text=prompt_text)
+        if not updated:
+            raise HTTPException(status_code=404, detail="System prompt not found.")
+        return {"status": "updated", "prompt": updated}
+
+    @app.post("/api/settings/system-prompts/{prompt_id}/activate")
+    async def activate_user_system_prompt_endpoint(request: Request, prompt_id: str):
+        user_id = _get_request_user_id(request)
+        if prompt_id == "default":
+            repo.set_active_user_system_prompt(user_id, None)
+            return {"status": "activated", "active_prompt_id": None}
+        activated = repo.set_active_user_system_prompt(user_id, prompt_id)
+        if not activated:
+            raise HTTPException(status_code=404, detail="System prompt not found.")
+        return {"status": "activated", "active_prompt_id": activated["id"], "prompt": activated}
+
+    @app.delete("/api/settings/system-prompts/{prompt_id}")
+    async def delete_user_system_prompt_endpoint(request: Request, prompt_id: str):
+        user_id = _get_request_user_id(request)
+        deleted = repo.delete_user_system_prompt(prompt_id, user_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="System prompt not found.")
+        return {"status": "deleted", "prompt_id": prompt_id}
 
     @app.get("/api/projects/{project_id}/doc-design")
     async def get_project_doc_design_endpoint(request: Request, project_id: str):

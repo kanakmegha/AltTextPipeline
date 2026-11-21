@@ -473,4 +473,27 @@ def apply_migrations(db: PostgresConnection) -> int:
         _record_version(db, 15)
         current_version = 15
 
+    # Migration 16: User-level custom system prompts
+    if current_version < 16:
+        with db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_system_prompts (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        prompt_text TEXT NOT NULL,
+                        is_active BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    """
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_user_system_prompts_user_id ON user_system_prompts(user_id);"
+                )
+        _record_version(db, 16)
+        current_version = 16
+
     return current_version

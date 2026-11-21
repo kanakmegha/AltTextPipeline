@@ -1409,8 +1409,15 @@ document.addEventListener("DOMContentLoaded", () => {
       ? versions.find(v => v.id === approvedVersionId)
       : null;
 
-    // Prefer approved version if image is currently approved; otherwise latest version
-    let activeVersion = approvedVersion || latestVersion || versions[versions.length - 1];
+    const latestSuccessful = [...versions].reverse().find(
+      v => v && v.status === "success" && (v.text || "").trim().length > 0
+    );
+    const validLatest = (latestVersion && latestVersion.status === "success" && (latestVersion.text || "").trim().length > 0)
+      ? latestVersion
+      : null;
+
+    // Prefer approved version if image is currently approved; otherwise latest successful version
+    let activeVersion = approvedVersion || validLatest || latestSuccessful || latestVersion || versions[versions.length - 1];
     currentActiveVersionId = activeVersion ? activeVersion.id : null;
 
     versions.forEach(v => {
@@ -1735,14 +1742,22 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // --- Working AI Generation Action ---
+  let generationInFlightImageId = null;
+  let generationRequestSeq = 0;
+
   async function triggerAltTextGeneration() {
     const sorted = getSortedReviewImages();
     const img = sorted[currentReviewIndex];
     if (!img || !currentProject) return;
 
+    if (generationInFlightImageId === img.id) return;
+    const targetImgId = img.id;
+    const mySeq = ++generationRequestSeq;
+    generationInFlightImageId = targetImgId;
+
     const lang = rwLangSelect ? rwLangSelect.value : "en-GB";
 
-    // Set UI to loading state
+    // Set UI to loading state without clearing existing draft
     if (rwGenerateDraftBtn) rwGenerateDraftBtn.disabled = true;
     if (rwRegenerateDraftBtn) rwRegenerateDraftBtn.disabled = true;
     if (rwGenSpinner) rwGenSpinner.style.display = "inline";
@@ -1753,40 +1768,61 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     try {
-      const res = await fetch(`/api/projects/${currentProject.project_id}/images/${img.id}/generate`, {
+      const res = await fetch(`/api/projects/${currentProject.project_id}/images/${targetImgId}/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ language: lang })
       });
-      const data = await res.json();
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_) {
+        throw new Error(`Invalid server response (HTTP ${res.status})`);
+      }
       if (!res.ok) {
-        throw new Error(data.detail?.message || data.detail || "Draft generation failed");
+        throw new Error(data?.detail?.message || data?.detail || `Draft generation failed (HTTP ${res.status})`);
       }
 
-      if (data.status === "failed" || (data.result && data.result.status === "failed")) {
-        const errMsg = data.result?.error_message || data.error_message || "Generation failed";
+      if (!data || data.status === "failed" || (data.result && data.result.status === "failed")) {
+        const errMsg = data?.result?.error_message || data?.error_message || "Generation failed";
         throw new Error(errMsg);
       }
 
+      const generatedText = (data.version?.text || data.result?.draft_text || "").trim();
+      if (!generatedText) {
+        throw new Error("AI provider returned an empty alt-text draft.");
+      }
+
+      if (mySeq !== generationRequestSeq) return;
+
       img.processing_status = "drafted";
-      const idx = currentImages.findIndex(i => i.id === img.id);
+      const idx = currentImages.findIndex(i => i.id === targetImgId);
       if (idx >= 0) currentImages[idx].processing_status = "drafted";
 
-      await renderReviewWorkspace();
+      const activeImg = getSortedReviewImages()[currentReviewIndex];
+      if (activeImg && activeImg.id === targetImgId) {
+        isAltTextDirty = false;
+        await renderReviewWorkspace();
+      }
       refreshAiStatus();
     } catch (err) {
-      if (rwErrorAlert) {
-        rwErrorAlert.textContent = "Generation failed: " + err.message;
-        rwErrorAlert.style.display = "block";
-      } else {
-        alert("Generation failed: " + err.message);
+      if (mySeq === generationRequestSeq) {
+        if (rwErrorAlert) {
+          rwErrorAlert.textContent = "Generation failed: " + err.message;
+          rwErrorAlert.style.display = "block";
+        } else {
+          alert("Generation failed: " + err.message);
+        }
       }
     } finally {
-      if (rwGenerateDraftBtn) rwGenerateDraftBtn.disabled = false;
-      if (rwRegenerateDraftBtn) rwRegenerateDraftBtn.disabled = false;
-      if (rwGenSpinner) rwGenSpinner.style.display = "none";
-      const hasDraft = currentReviewImageVersions && currentReviewImageVersions.length > 0;
-      if (rwGenBtnText) rwGenBtnText.textContent = hasDraft ? "✨ Regenerate Alt Text" : "✨ Generate Alt Text";
+      if (generationInFlightImageId === targetImgId && mySeq === generationRequestSeq) {
+        generationInFlightImageId = null;
+        if (rwGenerateDraftBtn) rwGenerateDraftBtn.disabled = false;
+        if (rwRegenerateDraftBtn) rwRegenerateDraftBtn.disabled = false;
+        if (rwGenSpinner) rwGenSpinner.style.display = "none";
+        const hasDraft = currentReviewImageVersions && currentReviewImageVersions.length > 0;
+        if (rwGenBtnText) rwGenBtnText.textContent = hasDraft ? "✨ Regenerate Alt Text" : "✨ Generate Alt Text";
+      }
     }
   }
 
@@ -1798,11 +1834,16 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // --- Working AI Revision Action with Follow-up prompt ---
+  let revisionInFlightImageId = null;
+  let revisionRequestSeq = 0;
+
   if (rwReviseBtn) {
     rwReviseBtn.addEventListener("click", async () => {
       const sorted = getSortedReviewImages();
       const img = sorted[currentReviewIndex];
       if (!img || !currentProject) return;
+
+      if (revisionInFlightImageId === img.id) return;
 
       const instruction = (rwRevisionInput ? rwRevisionInput.value : "").trim();
       if (!instruction) {
@@ -1813,13 +1854,16 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
+      const targetImgId = img.id;
+      const mySeq = ++revisionRequestSeq;
+      revisionInFlightImageId = targetImgId;
       const lang = rwLangSelect ? rwLangSelect.value : "en-GB";
       rwReviseBtn.disabled = true;
       if (rwReviseSpinner) rwReviseSpinner.style.display = "inline";
       if (rwErrorAlert) rwErrorAlert.style.display = "none";
 
       try {
-        const res = await fetch(`/api/projects/${currentProject.project_id}/images/${img.id}/generate`, {
+        const res = await fetch(`/api/projects/${currentProject.project_id}/images/${targetImgId}/generate`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1828,29 +1872,57 @@ document.addEventListener("DOMContentLoaded", () => {
           })
         });
 
-        const data = await res.json();
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (_) {
+          throw new Error(`Invalid server response (HTTP ${res.status})`);
+        }
         if (!res.ok) {
-          throw new Error(data.detail?.message || data.detail || "Revision generation failed");
+          throw new Error(data?.detail?.message || data?.detail || `Revision generation failed (HTTP ${res.status})`);
+        }
+        if (!data || data.status === "failed" || (data.result && data.result.status === "failed")) {
+          const errMsg = data?.result?.error_message || data?.error_message || "AI provider returned a failed revision.";
+          throw new Error(errMsg);
         }
 
-        if (rwRevisionInput) rwRevisionInput.value = "";
+        const revisedText = (data.version?.text || data.result?.draft_text || "").trim();
+        if (!revisedText) {
+          throw new Error("AI provider returned an empty revision.");
+        }
 
-        // Reset image status to drafted (requires conscious re-approval!)
+        // Ignore stale responses if a newer revision request was started
+        if (mySeq !== revisionRequestSeq) return;
+
+        // Update cached image status to drafted (requires conscious re-approval)
         img.processing_status = "drafted";
-        const idx = currentImages.findIndex(i => i.id === img.id);
+        const idx = currentImages.findIndex(i => i.id === targetImgId);
         if (idx >= 0) currentImages[idx].processing_status = "drafted";
 
-        await renderReviewWorkspace();
+        // Only clear the follow-up prompt and refresh workspace if still viewing the same image
+        const activeImg = getSortedReviewImages()[currentReviewIndex];
+        if (activeImg && activeImg.id === targetImgId) {
+          if (rwRevisionInput) rwRevisionInput.value = "";
+          isRevisionDirty = false;
+          isAltTextDirty = false;
+          await renderReviewWorkspace();
+        }
       } catch (err) {
-        if (rwErrorAlert) {
-          rwErrorAlert.textContent = "Revision failed: " + err.message;
-          rwErrorAlert.style.display = "block";
-        } else {
-          alert("Revision failed: " + err.message);
+        if (mySeq === revisionRequestSeq) {
+          // Preserve existing alt text and follow-up prompt on failure so user can retry
+          if (rwErrorAlert) {
+            rwErrorAlert.textContent = "Revision failed: " + err.message;
+            rwErrorAlert.style.display = "block";
+          } else {
+            alert("Revision failed: " + err.message);
+          }
         }
       } finally {
-        rwReviseBtn.disabled = false;
-        if (rwReviseSpinner) rwReviseSpinner.style.display = "none";
+        if (revisionInFlightImageId === targetImgId && mySeq === revisionRequestSeq) {
+          revisionInFlightImageId = null;
+          rwReviseBtn.disabled = false;
+          if (rwReviseSpinner) rwReviseSpinner.style.display = "none";
+        }
       }
     });
   }
