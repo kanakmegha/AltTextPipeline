@@ -41,6 +41,7 @@ class GenerationRequest:
     revision_instruction: Optional[str] = None
     max_output_tokens: int = 500
     temperature: float = 0.2
+    system_prompt_override: Optional[str] = None
 
     @property
     def prompt_hash(self) -> str:
@@ -56,6 +57,7 @@ class GenerationResult:
     language: str
     status: str  # "success" or "failed"
     error_message: Optional[str] = None
+    error_category: Optional[str] = None
     token_usage: Optional[TokenUsage] = None
     estimated_cost_usd: float = 0.0
     duration_seconds: float = 0.0
@@ -72,6 +74,7 @@ class GenerationResult:
             "language": self.language,
             "status": self.status,
             "error_message": self.error_message,
+            "error_category": self.error_category,
             "token_usage": self.token_usage.to_dict() if self.token_usage else None,
             "estimated_cost_usd": self.estimated_cost_usd,
             "duration_seconds": self.duration_seconds,

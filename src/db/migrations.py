@@ -441,4 +441,67 @@ def apply_migrations(db: DatabaseConnection) -> int:
             conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (15, now_iso))
             current_version = 15
 
+        # Migration 16: User-level custom system prompts
+        if current_version < 16:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_system_prompts (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    prompt_text TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_user_system_prompts_user_id ON user_system_prompts(user_id);"
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (16, now_iso))
+            current_version = 16
+
+        # Migration 17: Tombstones for permanently deleted extracted images
+        if current_version < 17:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS deleted_image_tombstones (
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    page_number INTEGER NOT NULL,
+                    xref INTEGER NOT NULL,
+                    placement_index INTEGER NOT NULL,
+                    deleted_image_id TEXT NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, page_number, xref, placement_index)
+                );
+                """
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (17, now_iso))
+            current_version = 17
+
+        # Migration 18: Scope deleted_image_tombstones by source_checksum
+        if current_version < 18:
+            cursor = conn.execute("PRAGMA table_info(deleted_image_tombstones);")
+            cols = {row[1] for row in cursor.fetchall()}
+            if "source_checksum" not in cols:
+                conn.execute(
+                    "ALTER TABLE deleted_image_tombstones ADD COLUMN source_checksum TEXT NOT NULL DEFAULT '';"
+                )
+            conn.execute(
+                """
+                UPDATE deleted_image_tombstones
+                SET source_checksum = COALESCE(
+                    (SELECT p.source_checksum FROM projects p WHERE p.id = deleted_image_tombstones.project_id),
+                    ''
+                )
+                WHERE source_checksum = '';
+                """
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (18, now_iso))
+            current_version = 18
+
     return current_version

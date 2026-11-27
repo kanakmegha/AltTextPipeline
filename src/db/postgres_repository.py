@@ -235,6 +235,17 @@ class PostgresRepository:
             with conn.cursor() as cur:
                 cur.execute(
                     """
+                    SELECT 1 FROM deleted_image_tombstones t
+                    JOIN projects p ON p.id = t.project_id
+                    WHERE t.project_id = %s AND t.page_number = %s AND t.xref = %s AND t.placement_index = %s
+                      AND t.source_checksum = COALESCE(p.source_checksum, '');
+                    """,
+                    (project_id, page_number, xref, placement_index),
+                )
+                if cur.fetchone():
+                    return None
+                cur.execute(
+                    """
                     INSERT INTO image_assets (
                         id, project_id, page_number, xref, placement_index,
                         bbox_x0, bbox_y0, bbox_x1, bbox_y1,
@@ -491,17 +502,32 @@ class PostgresRepository:
         return self.get_image_asset(image_id)
 
     def list_image_asset_source_keys(self, project_id: str) -> Dict[tuple, str]:
-        """Return {(page_number, xref, placement_index): image_id} for a project in one query."""
+        """Return {(page_number, xref, placement_index): image_id} for a project, including deleted tombstones."""
         with self.db.session() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT id, page_number, xref, placement_index FROM image_assets WHERE project_id = %s;",
                     (project_id,),
                 )
-                return {
+                keys = {
                     (int(row["page_number"]), int(row["xref"]), int(row["placement_index"])): row["id"]
                     for row in cur.fetchall()
                 }
+                cur.execute(
+                    """
+                    SELECT t.deleted_image_id, t.page_number, t.xref, t.placement_index
+                    FROM deleted_image_tombstones t
+                    JOIN projects p ON p.id = t.project_id
+                    WHERE t.project_id = %s AND t.source_checksum = COALESCE(p.source_checksum, '');
+                    """,
+                    (project_id,),
+                )
+                for row in cur.fetchall():
+                    keys.setdefault(
+                        (int(row["page_number"]), int(row["xref"]), int(row["placement_index"])),
+                        row["deleted_image_id"],
+                    )
+                return keys
 
     def create_image_assets_batch(self, items: List[Dict[str, Any]]) -> int:
         """Idempotently insert image_assets rows in a single transaction."""
@@ -514,14 +540,25 @@ class PostgresRepository:
                 existing_keys = set()
                 blocked_projects = set()
                 for pid in project_ids:
-                    cur.execute("SELECT cleanup_status FROM projects WHERE id = %s;", (pid,))
+                    cur.execute("SELECT cleanup_status, source_checksum FROM projects WHERE id = %s;", (pid,))
                     prow = cur.fetchone()
                     if not prow or (prow["cleanup_status"] or "retained") in ("cleaning", "deleting"):
                         blocked_projects.add(pid)
                         continue
+                    proj_checksum = prow["source_checksum"] or ""
                     cur.execute(
                         "SELECT page_number, xref, placement_index FROM image_assets WHERE project_id = %s;",
                         (pid,),
+                    )
+                    for row in cur.fetchall():
+                        existing_keys.add((pid, int(row["page_number"]), int(row["xref"]), int(row["placement_index"])))
+                    cur.execute(
+                        """
+                        SELECT page_number, xref, placement_index
+                        FROM deleted_image_tombstones
+                        WHERE project_id = %s AND source_checksum = %s;
+                        """,
+                        (pid, proj_checksum),
                     )
                     for row in cur.fetchall():
                         existing_keys.add((pid, int(row["page_number"]), int(row["xref"]), int(row["placement_index"])))
@@ -711,6 +748,234 @@ class PostgresRepository:
                 )
         return self.get_image_asset(image_id)
 
+    def delete_image_permanently(
+        self,
+        project_id: str,
+        image_id: str,
+        storage: Any = None,
+        actor_id: str = "editor",
+    ) -> Dict[str, Any]:
+        """
+        Permanently delete a single extracted image using durable two-phase cleanup:
+          Phase 1 (atomic DB tx): record source_checksum-scoped tombstone, delete image-specific
+            DB records (preserving shared captions/groups and shared blobs), record audit event,
+            and create a pending cleanup_operations row if an exclusive blob must be removed.
+          Phase 2 (post-commit): delete the exclusive storage object and finalize or mark failed
+            for retry via retry_cleanup_operation without ever leaving a broken DB row.
+        """
+        now = utc_now_iso()
+        cleanup_op_id: Optional[str] = None
+        file_storage_key = ""
+        is_source_key = False
+        shared_blob = False
+        orphaned_group_deleted = False
+        group_id: Optional[str] = None
+
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM image_assets WHERE id = %s AND project_id = %s FOR UPDATE;",
+                    (image_id, project_id),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return {"status": "not_found", "project_id": project_id, "image_id": image_id}
+
+                img = dict(row)
+                file_storage_key = (img.get("file_storage_key") or "").strip()
+                group_id = img.get("group_id")
+
+                cur.execute(
+                    "SELECT source_storage_key, source_checksum FROM projects WHERE id = %s;",
+                    (project_id,),
+                )
+                prow = cur.fetchone()
+                source_storage_key = (prow["source_storage_key"] if prow else "") or ""
+                source_checksum = (prow["source_checksum"] if prow else "") or ""
+
+                # 1. Record extraction tombstone scoped by (project_id, page_number, xref, placement_index) + source_checksum
+                cur.execute(
+                    """
+                    INSERT INTO deleted_image_tombstones (
+                        project_id, page_number, xref, placement_index, deleted_image_id, source_checksum, deleted_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (project_id, page_number, xref, placement_index)
+                    DO UPDATE SET deleted_image_id = EXCLUDED.deleted_image_id,
+                                  source_checksum = EXCLUDED.source_checksum,
+                                  deleted_at = EXCLUDED.deleted_at;
+                    """,
+                    (
+                        project_id,
+                        int(img["page_number"]),
+                        int(img["xref"]),
+                        int(img["placement_index"]),
+                        image_id,
+                        source_checksum,
+                        now,
+                    ),
+                )
+
+                # 2. Check whether storage object is shared or is the source PDF
+                if file_storage_key:
+                    if file_storage_key.startswith("source/") or (source_storage_key and file_storage_key == source_storage_key):
+                        is_source_key = True
+
+                    cur.execute(
+                        "SELECT COUNT(*) AS cnt FROM image_assets WHERE file_storage_key = %s AND id != %s;",
+                        (file_storage_key, image_id),
+                    )
+                    shared_row = cur.fetchone()
+                    shared_blob = bool(shared_row and int(shared_row["cnt"]) > 0)
+
+                # 3. Delete image-specific DB records in FK-safe order
+                cur.execute("DELETE FROM approvals WHERE image_id = %s;", (image_id,))
+                cur.execute("DELETE FROM alt_text_versions WHERE image_id = %s;", (image_id,))
+                cur.execute("DELETE FROM jobs WHERE image_id = %s;", (image_id,))
+                cur.execute("UPDATE ai_usage_ledger SET image_id = NULL WHERE image_id = %s;", (image_id,))
+                cur.execute(
+                    "DELETE FROM image_assets WHERE id = %s AND project_id = %s;",
+                    (image_id, project_id),
+                )
+
+                # 4. Only clean up figure_group if it has zero remaining image references
+                if group_id:
+                    cur.execute(
+                        "SELECT COUNT(*) AS cnt FROM image_assets WHERE project_id = %s AND group_id = %s;",
+                        (project_id, group_id),
+                    )
+                    remaining_row = cur.fetchone()
+                    if not remaining_row or int(remaining_row["cnt"]) == 0:
+                        cur.execute(
+                            "DELETE FROM figure_groups WHERE id = %s AND project_id = %s;",
+                            (group_id, project_id),
+                        )
+                        orphaned_group_deleted = True
+
+                # 5. Record audit event
+                audit_id = f"aud_{uuid.uuid4().hex[:12]}"
+                audit_details = json.dumps({
+                    "page_number": img.get("page_number"),
+                    "suggested_filename": img.get("suggested_filename"),
+                    "file_storage_key": file_storage_key,
+                    "shared_blob_preserved": shared_blob,
+                    "orphaned_group_deleted": orphaned_group_deleted,
+                    "group_id": group_id,
+                })
+                cur.execute(
+                    """
+                    INSERT INTO audit_events (
+                        id, project_id, event_type, target_type, target_id, details, actor_id, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    (audit_id, project_id, "image_deleted", "image", image_id, audit_details, actor_id or "editor", now),
+                )
+
+                # 6. Enqueue durable cleanup operation in the same transaction if blob must be deleted
+                if storage is not None and file_storage_key and not is_source_key and not shared_blob:
+                    cleanup_op_id = f"cln_{uuid.uuid4().hex[:12]}"
+                    cur.execute(
+                        """
+                        INSERT INTO cleanup_operations (
+                            id, project_id, cleanup_mode, status, target_blob_keys,
+                            deleted_blob_keys, missing_blob_keys, failed_blob_keys,
+                            db_records_summary, audit_summary, started_at, created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                        """,
+                        (
+                            cleanup_op_id,
+                            project_id,
+                            "delete_image",
+                            "deleting_blobs",
+                            json.dumps([file_storage_key]),
+                            "[]",
+                            "[]",
+                            "{}",
+                            json.dumps({"image_id": image_id}),
+                            json.dumps([audit_id]),
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+
+        # Phase 2: DB transaction is committed; delete exclusive storage object and finalize manifest
+        deleted_blob = False
+        missing_blob = False
+        if cleanup_op_id and storage is not None:
+            try:
+                del_res = storage.delete_object(project_id, file_storage_key)
+            except Exception as exc:
+                err_msg = f"Storage deletion exception: {exc}"
+                self.update_cleanup_operation_blobs(
+                    operation_id=cleanup_op_id,
+                    status="failed",
+                    deleted_keys=[],
+                    missing_keys=[],
+                    failed_keys={file_storage_key: str(exc)},
+                    error_message=err_msg,
+                )
+                return {
+                    "status": "deleted",
+                    "cleanup_status": "pending_retry",
+                    "cleanup_operation_id": cleanup_op_id,
+                    "cleanup_error": err_msg,
+                    "project_id": project_id,
+                    "image_id": image_id,
+                    "deleted_blob": False,
+                    "missing_blob": False,
+                    "shared_blob_preserved": shared_blob,
+                    "orphaned_group_deleted": orphaned_group_deleted,
+                    "deleted_group_id": group_id if orphaned_group_deleted else None,
+                }
+
+            if del_res.has_failures:
+                err_msg = f"Failed to delete image storage asset '{file_storage_key}': {del_res.failed}"
+                self.update_cleanup_operation_blobs(
+                    operation_id=cleanup_op_id,
+                    status="failed",
+                    deleted_keys=del_res.deleted,
+                    missing_keys=del_res.missing,
+                    failed_keys=del_res.failed,
+                    error_message=err_msg,
+                )
+                return {
+                    "status": "deleted",
+                    "cleanup_status": "pending_retry",
+                    "cleanup_operation_id": cleanup_op_id,
+                    "cleanup_error": err_msg,
+                    "project_id": project_id,
+                    "image_id": image_id,
+                    "deleted_blob": False,
+                    "missing_blob": False,
+                    "shared_blob_preserved": shared_blob,
+                    "orphaned_group_deleted": orphaned_group_deleted,
+                    "deleted_group_id": group_id if orphaned_group_deleted else None,
+                }
+
+            deleted_blob = file_storage_key in del_res.deleted
+            missing_blob = file_storage_key in del_res.missing
+            self.update_cleanup_operation_blobs(
+                operation_id=cleanup_op_id,
+                status="deleting_records",
+                deleted_keys=del_res.deleted,
+                missing_keys=del_res.missing,
+                failed_keys={},
+            )
+            self.finalize_cleanup_records(cleanup_op_id)
+
+        return {
+            "status": "deleted",
+            "cleanup_status": "completed",
+            "cleanup_operation_id": cleanup_op_id,
+            "project_id": project_id,
+            "image_id": image_id,
+            "deleted_blob": deleted_blob,
+            "missing_blob": missing_blob,
+            "shared_blob_preserved": shared_blob,
+            "orphaned_group_deleted": orphaned_group_deleted,
+            "deleted_group_id": group_id if orphaned_group_deleted else None,
+        }
+
     def update_image_caption(
         self,
         image_id: str,
@@ -773,6 +1038,12 @@ class PostgresRepository:
         with self.db.session() as conn:
             with conn.cursor() as cur:
                 cur.execute(
+                    "SELECT 1 FROM image_assets WHERE id = %s;",
+                    (image_id,),
+                )
+                if not cur.fetchone():
+                    raise ValueError(f"Image asset '{image_id}' does not exist or was deleted.")
+                cur.execute(
                     """
                     INSERT INTO alt_text_versions (
                         id, image_id, version_number, text, revision_instruction,
@@ -824,10 +1095,20 @@ class PostgresRepository:
         with self.db.session() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT * FROM alt_text_versions WHERE image_id = %s ORDER BY version_number DESC LIMIT 1;",
-                    (image_id,)
+                    """
+                    SELECT * FROM alt_text_versions
+                    WHERE image_id = %s AND status = 'success' AND TRIM(COALESCE(text, '')) != ''
+                    ORDER BY version_number DESC LIMIT 1;
+                    """,
+                    (image_id,),
                 )
                 row = cur.fetchone()
+                if not row:
+                    cur.execute(
+                        "SELECT * FROM alt_text_versions WHERE image_id = %s ORDER BY version_number DESC LIMIT 1;",
+                        (image_id,),
+                    )
+                    row = cur.fetchone()
                 if not row:
                     return None
                 data = dict(row)
@@ -2249,7 +2530,9 @@ class PostgresRepository:
                 cur.execute(
                     """
                     SELECT * FROM cleanup_operations
-                    WHERE project_id = %s AND status IN ('pending', 'deleting_blobs', 'deleting_records')
+                    WHERE project_id = %s
+                      AND cleanup_mode IN ('extracted', 'all_source', 'delete_project')
+                      AND status IN ('pending', 'deleting_blobs', 'deleting_records')
                     ORDER BY created_at DESC LIMIT 1;
                     """,
                     (project_id,)
@@ -2627,6 +2910,34 @@ class PostgresRepository:
             )
 
         now = utc_now_iso()
+
+        if mode == "delete_image":
+            with self.db.session() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE cleanup_operations
+                        SET status = 'completed', completed_at = %s, updated_at = %s
+                        WHERE id = %s;
+                        """,
+                        (now, now, operation_id),
+                    )
+            self.record_audit_event(
+                event_id=str(uuid.uuid4()),
+                project_id=project_id,
+                event_type="image_cleanup_completed",
+                target_type="cleanup_operation",
+                target_id=operation_id,
+                details={
+                    "cleanup_operation_id": operation_id,
+                    "cleanup_mode": mode,
+                    "deleted_records": op.get("db_records_summary") or {},
+                    "deleted_blob_count": len(deleted_keys),
+                    "missing_blob_count": len(missing_keys),
+                },
+                actor_id="editor",
+            )
+            return self.get_cleanup_operation(operation_id)
 
         with self.db.session() as conn:
             with conn.cursor() as cur:
@@ -3603,3 +3914,158 @@ class PostgresRepository:
                     "DELETE FROM user_doc_preferences WHERE user_id = %s;",
                     (uid,),
                 )
+
+    # ============================================================
+    # User System Prompts
+    # ============================================================
+
+    def list_user_system_prompts(self, user_id: str) -> List[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        if not uid:
+            return []
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM user_system_prompts WHERE user_id = %s ORDER BY created_at ASC;",
+                    (uid,),
+                )
+                rows = cur.fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["is_active"] = bool(d.get("is_active"))
+            d["created_at"] = _to_iso(d.get("created_at"))
+            d["updated_at"] = _to_iso(d.get("updated_at"))
+            out.append(d)
+        return out
+
+    def get_active_user_system_prompt(self, user_id: str) -> Optional[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        if not uid:
+            return None
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM user_system_prompts WHERE user_id = %s AND is_active = TRUE LIMIT 1;",
+                    (uid,),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["is_active"] = True
+        d["created_at"] = _to_iso(d.get("created_at"))
+        d["updated_at"] = _to_iso(d.get("updated_at"))
+        return d
+
+    def create_user_system_prompt(
+        self,
+        prompt_id: str,
+        user_id: str,
+        name: str,
+        prompt_text: str,
+        is_active: bool = False,
+    ) -> Dict[str, Any]:
+        uid = (user_id or "").strip()
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                if is_active:
+                    cur.execute(
+                        "UPDATE user_system_prompts SET is_active = FALSE, updated_at = %s WHERE user_id = %s;",
+                        (now, uid),
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO user_system_prompts (id, user_id, name, prompt_text, is_active, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *;
+                    """,
+                    (prompt_id, uid, name, prompt_text, bool(is_active), now, now),
+                )
+                row = cur.fetchone()
+        d = dict(row)
+        d["is_active"] = bool(d.get("is_active"))
+        d["created_at"] = _to_iso(d.get("created_at"))
+        d["updated_at"] = _to_iso(d.get("updated_at"))
+        return d
+
+    def update_user_system_prompt(
+        self,
+        prompt_id: str,
+        user_id: str,
+        name: Optional[str] = None,
+        prompt_text: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        fields = []
+        values: List[Any] = []
+        if name is not None:
+            fields.append("name = %s")
+            values.append(name)
+        if prompt_text is not None:
+            fields.append("prompt_text = %s")
+            values.append(prompt_text)
+        if not fields:
+            return None
+        now = utc_now_iso()
+        fields.append("updated_at = %s")
+        values.extend([now, prompt_id, uid])
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE user_system_prompts SET {', '.join(fields)} WHERE id = %s AND user_id = %s RETURNING *;",
+                    tuple(values),
+                )
+                row = cur.fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["is_active"] = bool(d.get("is_active"))
+        d["created_at"] = _to_iso(d.get("created_at"))
+        d["updated_at"] = _to_iso(d.get("updated_at"))
+        return d
+
+    def set_active_user_system_prompt(self, user_id: str, prompt_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        uid = (user_id or "").strip()
+        if not uid:
+            return None
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                if prompt_id and prompt_id != "default":
+                    cur.execute(
+                        "SELECT id FROM user_system_prompts WHERE id = %s AND user_id = %s;",
+                        (prompt_id, uid),
+                    )
+                    if not cur.fetchone():
+                        return None
+                    cur.execute(
+                        "UPDATE user_system_prompts SET is_active = FALSE, updated_at = %s WHERE user_id = %s;",
+                        (now, uid),
+                    )
+                    cur.execute(
+                        "UPDATE user_system_prompts SET is_active = TRUE, updated_at = %s WHERE id = %s AND user_id = %s RETURNING *;",
+                        (now, prompt_id, uid),
+                    )
+                    row = cur.fetchone()
+                    d = dict(row)
+                    d["is_active"] = True
+                    d["created_at"] = _to_iso(d.get("created_at"))
+                    d["updated_at"] = _to_iso(d.get("updated_at"))
+                    return d
+                cur.execute(
+                    "UPDATE user_system_prompts SET is_active = FALSE, updated_at = %s WHERE user_id = %s;",
+                    (now, uid),
+                )
+        return None
+
+    def delete_user_system_prompt(self, prompt_id: str, user_id: str) -> bool:
+        uid = (user_id or "").strip()
+        with self.db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM user_system_prompts WHERE id = %s AND user_id = %s;",
+                    (prompt_id, uid),
+                )
+                return cur.rowcount == 1

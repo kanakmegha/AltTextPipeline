@@ -135,6 +135,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const rwGenBtnText = document.getElementById("rwGenBtnText");
   const rwSaveDraftBtn = document.getElementById("rwSaveDraftBtn");
   const rwApproveBtn = document.getElementById("rwApproveBtn");
+  const rwDeleteImageBtn = document.getElementById("rwDeleteImageBtn");
+  const rwToastBanner = document.getElementById("rwToastBanner");
 
   // Modals
   const inspectionModal = document.getElementById("inspectionModal");
@@ -144,10 +146,23 @@ document.addEventListener("DOMContentLoaded", () => {
   const focusedPreviewImg = document.getElementById("focusedPreviewImg");
   const focusedPreviewCaption = document.getElementById("focusedPreviewCaption");
   const focusedPreviewCloseBtn = document.getElementById("focusedPreviewCloseBtn");
+  const deleteImageModal = document.getElementById("deleteImageModal");
+  const deleteImageCloseBtn = document.getElementById("deleteImageCloseBtn");
+  const deleteImageCancelBtn = document.getElementById("deleteImageCancelBtn");
+  const deleteImageConfirmBtn = document.getElementById("deleteImageConfirmBtn");
+  const deleteImageSpinner = document.getElementById("deleteImageSpinner");
+  const deleteImageThumb = document.getElementById("deleteImageThumb");
+  const deleteImageFilename = document.getElementById("deleteImageFilename");
+  const deleteImagePage = document.getElementById("deleteImagePage");
+  const deleteImageCaption = document.getElementById("deleteImageCaption");
+  const deleteImageError = document.getElementById("deleteImageError");
 
   // State
   let currentProject = null;
   let currentImages = [];
+  const deletedImageIds = new Set();
+  let deleteInFlightImageId = null;
+  let pendingDeleteImageId = null;
   let currentGroups = [];
   let currentFilter = "all";
   let currentPdfPage = 1;
@@ -429,9 +444,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const scrollY = window.scrollY;
 
     // Deduplicate incoming images by ID while preserving latest server metadata
+    // Exclude images permanently deleted in this session so stale polls never resurrect them
     const dedupMap = new Map();
     for (const img of (incomingImages || [])) {
-      if (img && img.id) dedupMap.set(img.id, img);
+      if (img && img.id && !deletedImageIds.has(img.id)) dedupMap.set(img.id, img);
     }
     currentImages = Array.from(dedupMap.values());
     if (Array.isArray(incomingGroups)) {
@@ -1235,9 +1251,59 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // --- Large Individual-Image Review Workspace ---
+  function setImageControlsDisabled(disabled) {
+    const controls = [
+      rwFocusPreviewBtn,
+      rwDeleteImageBtn,
+      rwSaveCaptionBtn,
+      rwResolveCaptionBtn,
+      rwGenerateDraftBtn,
+      rwRegenerateDraftBtn,
+      rwSaveDraftBtn,
+      rwApproveBtn,
+      rwReviseBtn,
+      rwCaptionEditInput,
+      rwDraftTextarea,
+      rwRevisionInput,
+      rwVersionSelect,
+      rwLangSelect,
+    ];
+    for (const el of controls) {
+      if (el) el.disabled = Boolean(disabled);
+    }
+  }
+
   async function renderReviewWorkspace() {
     const sorted = getSortedReviewImages();
-    if (!sorted || sorted.length === 0) return;
+    if (!sorted || sorted.length === 0) {
+      updateOverallProgress();
+      setImageControlsDisabled(true);
+      if (rwImageHeading) rwImageHeading.textContent = "Image Review — No Images Remaining";
+      if (rwPageBadge) rwPageBadge.textContent = "Page —";
+      if (rwFilenameBadge) rwFilenameBadge.textContent = "No images";
+      if (rwImageCounter) rwImageCounter.textContent = "0 of 0";
+      if (rwPrevBtn) rwPrevBtn.disabled = true;
+      if (rwNextBtn) rwNextBtn.disabled = true;
+      if (rwGroupBadge) rwGroupBadge.style.display = "none";
+      if (rwStatusBadge) {
+        rwStatusBadge.className = "status-pill review";
+        rwStatusBadge.textContent = "No Images";
+      }
+      if (rwImagePreview) {
+        rwImagePreview.removeAttribute("src");
+        rwImagePreview.alt = "No image selected";
+      }
+      if (rwDimensionsText) rwDimensionsText.textContent = "";
+      if (rwCaptionText) rwCaptionText.textContent = "(No images in this project)";
+      if (rwCaptionEditInput) rwCaptionEditInput.value = "";
+      if (rwDraftTextarea) rwDraftTextarea.value = "";
+      if (rwRevisionInput) rwRevisionInput.value = "";
+      if (rwVersionSelect) rwVersionSelect.innerHTML = "";
+      if (rwVersionBadge) rwVersionBadge.textContent = "No Draft";
+      return;
+    }
+
+    setImageControlsDisabled(false);
 
     if (currentReviewIndex < 0) currentReviewIndex = 0;
     if (currentReviewIndex >= sorted.length) currentReviewIndex = sorted.length - 1;
@@ -1409,8 +1475,15 @@ document.addEventListener("DOMContentLoaded", () => {
       ? versions.find(v => v.id === approvedVersionId)
       : null;
 
-    // Prefer approved version if image is currently approved; otherwise latest version
-    let activeVersion = approvedVersion || latestVersion || versions[versions.length - 1];
+    const latestSuccessful = [...versions].reverse().find(
+      v => v && v.status === "success" && (v.text || "").trim().length > 0
+    );
+    const validLatest = (latestVersion && latestVersion.status === "success" && (latestVersion.text || "").trim().length > 0)
+      ? latestVersion
+      : null;
+
+    // Prefer approved version if image is currently approved; otherwise latest successful version
+    let activeVersion = approvedVersion || validLatest || latestSuccessful || latestVersion || versions[versions.length - 1];
     currentActiveVersionId = activeVersion ? activeVersion.id : null;
 
     versions.forEach(v => {
@@ -1735,14 +1808,22 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // --- Working AI Generation Action ---
+  let generationInFlightImageId = null;
+  let generationRequestSeq = 0;
+
   async function triggerAltTextGeneration() {
     const sorted = getSortedReviewImages();
     const img = sorted[currentReviewIndex];
     if (!img || !currentProject) return;
 
+    if (generationInFlightImageId === img.id) return;
+    const targetImgId = img.id;
+    const mySeq = ++generationRequestSeq;
+    generationInFlightImageId = targetImgId;
+
     const lang = rwLangSelect ? rwLangSelect.value : "en-GB";
 
-    // Set UI to loading state
+    // Set UI to loading state without clearing existing draft
     if (rwGenerateDraftBtn) rwGenerateDraftBtn.disabled = true;
     if (rwRegenerateDraftBtn) rwRegenerateDraftBtn.disabled = true;
     if (rwGenSpinner) rwGenSpinner.style.display = "inline";
@@ -1753,40 +1834,61 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     try {
-      const res = await fetch(`/api/projects/${currentProject.project_id}/images/${img.id}/generate`, {
+      const res = await fetch(`/api/projects/${currentProject.project_id}/images/${targetImgId}/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ language: lang })
       });
-      const data = await res.json();
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_) {
+        throw new Error(`Invalid server response (HTTP ${res.status})`);
+      }
       if (!res.ok) {
-        throw new Error(data.detail?.message || data.detail || "Draft generation failed");
+        throw new Error(data?.detail?.message || data?.detail || `Draft generation failed (HTTP ${res.status})`);
       }
 
-      if (data.status === "failed" || (data.result && data.result.status === "failed")) {
-        const errMsg = data.result?.error_message || data.error_message || "Generation failed";
+      if (!data || data.status === "failed" || (data.result && data.result.status === "failed")) {
+        const errMsg = data?.result?.error_message || data?.error_message || "Generation failed";
         throw new Error(errMsg);
       }
 
+      const generatedText = (data.version?.text || data.result?.draft_text || "").trim();
+      if (!generatedText) {
+        throw new Error("AI provider returned an empty alt-text draft.");
+      }
+
+      if (mySeq !== generationRequestSeq) return;
+
       img.processing_status = "drafted";
-      const idx = currentImages.findIndex(i => i.id === img.id);
+      const idx = currentImages.findIndex(i => i.id === targetImgId);
       if (idx >= 0) currentImages[idx].processing_status = "drafted";
 
-      await renderReviewWorkspace();
+      const activeImg = getSortedReviewImages()[currentReviewIndex];
+      if (activeImg && activeImg.id === targetImgId) {
+        isAltTextDirty = false;
+        await renderReviewWorkspace();
+      }
       refreshAiStatus();
     } catch (err) {
-      if (rwErrorAlert) {
-        rwErrorAlert.textContent = "Generation failed: " + err.message;
-        rwErrorAlert.style.display = "block";
-      } else {
-        alert("Generation failed: " + err.message);
+      if (mySeq === generationRequestSeq) {
+        if (rwErrorAlert) {
+          rwErrorAlert.textContent = "Generation failed: " + err.message;
+          rwErrorAlert.style.display = "block";
+        } else {
+          alert("Generation failed: " + err.message);
+        }
       }
     } finally {
-      if (rwGenerateDraftBtn) rwGenerateDraftBtn.disabled = false;
-      if (rwRegenerateDraftBtn) rwRegenerateDraftBtn.disabled = false;
-      if (rwGenSpinner) rwGenSpinner.style.display = "none";
-      const hasDraft = currentReviewImageVersions && currentReviewImageVersions.length > 0;
-      if (rwGenBtnText) rwGenBtnText.textContent = hasDraft ? "✨ Regenerate Alt Text" : "✨ Generate Alt Text";
+      if (generationInFlightImageId === targetImgId && mySeq === generationRequestSeq) {
+        generationInFlightImageId = null;
+        if (rwGenerateDraftBtn) rwGenerateDraftBtn.disabled = false;
+        if (rwRegenerateDraftBtn) rwRegenerateDraftBtn.disabled = false;
+        if (rwGenSpinner) rwGenSpinner.style.display = "none";
+        const hasDraft = currentReviewImageVersions && currentReviewImageVersions.length > 0;
+        if (rwGenBtnText) rwGenBtnText.textContent = hasDraft ? "✨ Regenerate Alt Text" : "✨ Generate Alt Text";
+      }
     }
   }
 
@@ -1798,11 +1900,16 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // --- Working AI Revision Action with Follow-up prompt ---
+  let revisionInFlightImageId = null;
+  let revisionRequestSeq = 0;
+
   if (rwReviseBtn) {
     rwReviseBtn.addEventListener("click", async () => {
       const sorted = getSortedReviewImages();
       const img = sorted[currentReviewIndex];
       if (!img || !currentProject) return;
+
+      if (revisionInFlightImageId === img.id) return;
 
       const instruction = (rwRevisionInput ? rwRevisionInput.value : "").trim();
       if (!instruction) {
@@ -1813,13 +1920,16 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
+      const targetImgId = img.id;
+      const mySeq = ++revisionRequestSeq;
+      revisionInFlightImageId = targetImgId;
       const lang = rwLangSelect ? rwLangSelect.value : "en-GB";
       rwReviseBtn.disabled = true;
       if (rwReviseSpinner) rwReviseSpinner.style.display = "inline";
       if (rwErrorAlert) rwErrorAlert.style.display = "none";
 
       try {
-        const res = await fetch(`/api/projects/${currentProject.project_id}/images/${img.id}/generate`, {
+        const res = await fetch(`/api/projects/${currentProject.project_id}/images/${targetImgId}/generate`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1828,29 +1938,57 @@ document.addEventListener("DOMContentLoaded", () => {
           })
         });
 
-        const data = await res.json();
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (_) {
+          throw new Error(`Invalid server response (HTTP ${res.status})`);
+        }
         if (!res.ok) {
-          throw new Error(data.detail?.message || data.detail || "Revision generation failed");
+          throw new Error(data?.detail?.message || data?.detail || `Revision generation failed (HTTP ${res.status})`);
+        }
+        if (!data || data.status === "failed" || (data.result && data.result.status === "failed")) {
+          const errMsg = data?.result?.error_message || data?.error_message || "AI provider returned a failed revision.";
+          throw new Error(errMsg);
         }
 
-        if (rwRevisionInput) rwRevisionInput.value = "";
+        const revisedText = (data.version?.text || data.result?.draft_text || "").trim();
+        if (!revisedText) {
+          throw new Error("AI provider returned an empty revision.");
+        }
 
-        // Reset image status to drafted (requires conscious re-approval!)
+        // Ignore stale responses if a newer revision request was started
+        if (mySeq !== revisionRequestSeq) return;
+
+        // Update cached image status to drafted (requires conscious re-approval)
         img.processing_status = "drafted";
-        const idx = currentImages.findIndex(i => i.id === img.id);
+        const idx = currentImages.findIndex(i => i.id === targetImgId);
         if (idx >= 0) currentImages[idx].processing_status = "drafted";
 
-        await renderReviewWorkspace();
+        // Only clear the follow-up prompt and refresh workspace if still viewing the same image
+        const activeImg = getSortedReviewImages()[currentReviewIndex];
+        if (activeImg && activeImg.id === targetImgId) {
+          if (rwRevisionInput) rwRevisionInput.value = "";
+          isRevisionDirty = false;
+          isAltTextDirty = false;
+          await renderReviewWorkspace();
+        }
       } catch (err) {
-        if (rwErrorAlert) {
-          rwErrorAlert.textContent = "Revision failed: " + err.message;
-          rwErrorAlert.style.display = "block";
-        } else {
-          alert("Revision failed: " + err.message);
+        if (mySeq === revisionRequestSeq) {
+          // Preserve existing alt text and follow-up prompt on failure so user can retry
+          if (rwErrorAlert) {
+            rwErrorAlert.textContent = "Revision failed: " + err.message;
+            rwErrorAlert.style.display = "block";
+          } else {
+            alert("Revision failed: " + err.message);
+          }
         }
       } finally {
-        rwReviseBtn.disabled = false;
-        if (rwReviseSpinner) rwReviseSpinner.style.display = "none";
+        if (revisionInFlightImageId === targetImgId && mySeq === revisionRequestSeq) {
+          revisionInFlightImageId = null;
+          rwReviseBtn.disabled = false;
+          if (rwReviseSpinner) rwReviseSpinner.style.display = "none";
+        }
       }
     });
   }
@@ -2203,6 +2341,158 @@ document.addEventListener("DOMContentLoaded", () => {
       alert("Failed to remove image from group: " + e.message);
     }
   };
+
+  function showWorkspaceToast(message, isError = false) {
+    if (!rwToastBanner) return;
+    rwToastBanner.textContent = message;
+    rwToastBanner.style.display = "block";
+    if (isError) {
+      rwToastBanner.style.background = "rgba(239, 68, 68, 0.14)";
+      rwToastBanner.style.border = "1px solid rgba(239, 68, 68, 0.45)";
+      rwToastBanner.style.color = "#fca5a5";
+    } else {
+      rwToastBanner.style.background = "rgba(16, 185, 129, 0.14)";
+      rwToastBanner.style.border = "1px solid rgba(16, 185, 129, 0.45)";
+      rwToastBanner.style.color = "#6ee7b7";
+    }
+  }
+
+  let lastFocusedBeforeDeleteModal = null;
+
+  function openDeleteImageModal(img) {
+    if (!img || !deleteImageModal) return;
+    lastFocusedBeforeDeleteModal = document.activeElement;
+    pendingDeleteImageId = img.id;
+    const pageNum = img.source_page_number ?? img.page_number ?? 1;
+    const cleanFilename = (img.suggested_filename || img.original_filename || "extracted_asset.png").replace(/^.*[\\\/]/, "");
+    if (deleteImageThumb && currentProject) {
+      deleteImageThumb.src = `/api/projects/${currentProject.project_id}/images/${img.id}/file`;
+    }
+    if (deleteImageFilename) deleteImageFilename.textContent = cleanFilename;
+    if (deleteImagePage) deleteImagePage.textContent = `Page ${pageNum}`;
+    if (deleteImageCaption) {
+      deleteImageCaption.textContent = (img.original_caption || "").trim() || "(No caption detected for this image)";
+    }
+    if (deleteImageError) {
+      deleteImageError.style.display = "none";
+      deleteImageError.textContent = "";
+    }
+    if (deleteImageConfirmBtn) deleteImageConfirmBtn.disabled = false;
+    if (deleteImageCancelBtn) deleteImageCancelBtn.disabled = false;
+    if (deleteImageSpinner) deleteImageSpinner.style.display = "none";
+    deleteImageModal.style.display = "flex";
+    if (deleteImageCancelBtn) deleteImageCancelBtn.focus();
+  }
+
+  function restoreFocusAfterDeleteModal() {
+    const target = lastFocusedBeforeDeleteModal;
+    lastFocusedBeforeDeleteModal = null;
+    if (target && typeof target.focus === "function" && !target.disabled && document.contains(target)) {
+      target.focus();
+    } else if (rwImageHeading) {
+      rwImageHeading.setAttribute("tabindex", "-1");
+      rwImageHeading.focus();
+    }
+  }
+
+  function closeDeleteImageModal() {
+    if (deleteInFlightImageId) return;
+    pendingDeleteImageId = null;
+    if (deleteImageModal) deleteImageModal.style.display = "none";
+    restoreFocusAfterDeleteModal();
+  }
+
+  async function confirmDeleteImage() {
+    if (!currentProject || !pendingDeleteImageId) return;
+    const targetId = pendingDeleteImageId;
+    if (deleteInFlightImageId === targetId) return;
+
+    deleteInFlightImageId = targetId;
+    if (deleteImageConfirmBtn) deleteImageConfirmBtn.disabled = true;
+    if (deleteImageCancelBtn) deleteImageCancelBtn.disabled = true;
+    if (deleteImageSpinner) deleteImageSpinner.style.display = "inline-block";
+    if (deleteImageError) {
+      deleteImageError.style.display = "none";
+      deleteImageError.textContent = "";
+    }
+
+    try {
+      const res = await fetch(`/api/projects/${currentProject.project_id}/images/${targetId}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.detail || data.message || `Failed to delete image (HTTP ${res.status}).`;
+        throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+      }
+
+      deletedImageIds.add(targetId);
+      currentImages = currentImages.filter(img => img && img.id !== targetId);
+      if (typeof selectedImageIds !== "undefined" && selectedImageIds && typeof selectedImageIds.delete === "function") {
+        selectedImageIds.delete(targetId);
+        if (typeof updateSelectionDock === "function") updateSelectionDock();
+      }
+      if (data.orphaned_group_deleted && data.deleted_group_id) {
+        currentGroups = currentGroups.filter(g => g && g.id !== data.deleted_group_id);
+      }
+
+      const newSorted = getSortedReviewImages();
+      if (newSorted.length === 0) {
+        currentReviewIndex = 0;
+      } else if (currentReviewIndex >= newSorted.length) {
+        currentReviewIndex = newSorted.length - 1;
+      }
+
+      isAltTextDirty = false;
+      isCaptionDirty = false;
+      deleteInFlightImageId = null;
+      pendingDeleteImageId = null;
+      if (deleteImageModal) deleteImageModal.style.display = "none";
+
+      updateHeaderCounts();
+      updateOverallProgress();
+      if (data.cleanup_status === "pending_retry") {
+        showWorkspaceToast("Image permanently deleted. Storage cleanup is pending retry.", false);
+      } else {
+        showWorkspaceToast("Image permanently deleted.", false);
+      }
+      await renderReviewWorkspace();
+      restoreFocusAfterDeleteModal();
+    } catch (err) {
+      deleteInFlightImageId = null;
+      if (deleteImageConfirmBtn) deleteImageConfirmBtn.disabled = false;
+      if (deleteImageCancelBtn) deleteImageCancelBtn.disabled = false;
+      if (deleteImageSpinner) deleteImageSpinner.style.display = "none";
+      const errMsg = (err && err.message) ? err.message : "Failed to delete image.";
+      if (deleteImageError) {
+        deleteImageError.textContent = errMsg;
+        deleteImageError.style.display = "block";
+      }
+      showWorkspaceToast(errMsg, true);
+    }
+  }
+
+  if (rwDeleteImageBtn) {
+    rwDeleteImageBtn.addEventListener("click", () => {
+      const sorted = getSortedReviewImages();
+      const img = sorted[currentReviewIndex];
+      if (img) openDeleteImageModal(img);
+    });
+  }
+  if (deleteImageCloseBtn) deleteImageCloseBtn.addEventListener("click", closeDeleteImageModal);
+  if (deleteImageCancelBtn) deleteImageCancelBtn.addEventListener("click", closeDeleteImageModal);
+  if (deleteImageConfirmBtn) deleteImageConfirmBtn.addEventListener("click", confirmDeleteImage);
+  if (deleteImageModal) {
+    deleteImageModal.addEventListener("click", (e) => {
+      if (e.target === deleteImageModal) closeDeleteImageModal();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && deleteImageModal && deleteImageModal.style.display === "flex") {
+      closeDeleteImageModal();
+    }
+  });
 
   function escapeHtml(str) {
     if (!str) return "";

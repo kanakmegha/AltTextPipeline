@@ -3,6 +3,7 @@
  */
 
 import { initDocDesigner } from "./doc-designer.js";
+import { initSystemPromptsSettings } from "./system-prompts.js";
 
 function getQueryProjectId() {
   const params = new URLSearchParams(window.location.search || "");
@@ -39,4 +40,6 @@ document.addEventListener("DOMContentLoaded", () => {
   initDocDesigner({
     projectId,
   });
+
+  initSystemPromptsSettings();
 });
