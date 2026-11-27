@@ -1430,10 +1430,39 @@ def create_app(
                 detail={"message": str(e), "is_budget_exceeded": True}
             )
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            msg = str(e)
+            if "does not exist or was deleted" in msg:
+                raise HTTPException(status_code=404, detail=msg)
+            raise HTTPException(status_code=400, detail=msg)
         except Exception:
             logger.error("Alt-text generation failed for image %s", image_id)
             raise HTTPException(status_code=500, detail="Generation failed due to an internal error.")
+
+    @app.delete("/api/projects/{project_id}/images/{image_id}")
+    async def delete_image_endpoint(request: Request, project_id: str, image_id: str):
+        _authorize_project_access(request, project_id)
+        actor_id = _resolve_actor_id(request, "editor")
+        try:
+            result = repo.delete_image_permanently(
+                project_id=project_id,
+                image_id=image_id,
+                storage=filestore,
+                actor_id=actor_id,
+            )
+        except StorageError as exc:
+            logger.error("Storage deletion failed for image %s in project %s: %s", image_id, project_id, exc)
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to delete image storage asset; image was not deleted.",
+            )
+        except Exception as exc:
+            logger.exception("Permanent image deletion failed for image %s in project %s", image_id, project_id)
+            raise HTTPException(status_code=500, detail=f"Failed to delete image: {str(exc)}")
+
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail="Image asset not found")
+
+        return result
 
     # ============================================================
     # Figure Group Review & Approval Endpoints (Phase 4.1)

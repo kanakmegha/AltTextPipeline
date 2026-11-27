@@ -223,3 +223,15 @@ CREATE TABLE IF NOT EXISTS user_doc_preferences (
 CREATE INDEX IF NOT EXISTS idx_audit_events_project ON audit_events(project_id);
 CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_image_assets_source ON image_assets(project_id, page_number, xref, placement_index);
+
+-- Tombstones for permanently deleted extracted images (prevents in-flight extraction re-insertion)
+CREATE TABLE IF NOT EXISTS deleted_image_tombstones (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    page_number INTEGER NOT NULL,
+    xref INTEGER NOT NULL,
+    placement_index INTEGER NOT NULL,
+    deleted_image_id TEXT NOT NULL,
+    source_checksum TEXT NOT NULL DEFAULT '',
+    deleted_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, page_number, xref, placement_index)
+);

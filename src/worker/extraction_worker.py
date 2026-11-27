@@ -423,23 +423,53 @@ def _finalize_document_grouping(repo, project_id, engine, contexts, metrics=None
         page_dimensions.update(context.get("page_dimensions", {}))
     final_images, groups = engine.group_extracted_pages(images_by_page, text_blocks_by_page, page_dimensions)
 
+    existing_imgs_by_id = (
+        {row["id"]: row for row in repo.list_project_images(project_id)}
+        if hasattr(repo, "list_project_images")
+        else {}
+    )
+    fallback_source_map = None
+    resolved_final_images = []
+    active_group_raw_ids = set()
+    for image in final_images:
+        existing_id = getattr(image, "image_id", None)
+        if not existing_id:
+            if fallback_source_map is None and hasattr(repo, "list_image_asset_source_keys"):
+                fallback_source_map = repo.list_image_asset_source_keys(project_id)
+            if fallback_source_map is not None:
+                existing_id = fallback_source_map.get((int(image.page_number), int(image.xref), int(image.placement_index)))
+            else:
+                existing = repo.find_image_asset_by_source(project_id, image.page_number, image.xref, image.placement_index)
+                existing_id = existing["id"] if existing else None
+        if not existing_id:
+            continue
+        if existing_imgs_by_id and existing_id not in existing_imgs_by_id:
+            continue
+        resolved_final_images.append((image, existing_id))
+        raw_gid = getattr(image, "group_id", None)
+        if raw_gid:
+            active_group_raw_ids.add(raw_gid)
+
     group_ids = {}
     group_payloads = []
-    for group in groups:
-        stable_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
-            f"{project_id}:{group.caption_page_number}:{group.caption_text}:{group.figure_label or ''}"))
-        group_ids[group.group_id] = stable_id
-        group_payloads.append({
-            "group_id": stable_id,
-            "project_id": project_id,
-            "caption_text": group.caption_text,
-            "caption_page_number": group.caption_page_number,
-            "caption_position": group.caption_position or "below",
-            "figure_label": group.figure_label,
-            "is_cross_page": group.is_cross_page,
-            "review_status": group.review_status,
-            "review_reasons": group.review_reasons,
-        })
+    if resolved_final_images:
+        for group in groups:
+            if group.group_id not in active_group_raw_ids:
+                continue
+            stable_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
+                f"{project_id}:{group.caption_page_number}:{group.caption_text}:{group.figure_label or ''}"))
+            group_ids[group.group_id] = stable_id
+            group_payloads.append({
+                "group_id": stable_id,
+                "project_id": project_id,
+                "caption_text": group.caption_text,
+                "caption_page_number": group.caption_page_number,
+                "caption_position": group.caption_position or "below",
+                "figure_label": group.figure_label,
+                "is_cross_page": group.is_cross_page,
+                "review_status": group.review_status,
+                "review_reasons": group.review_reasons,
+            })
 
     groups_created = 0
     if group_payloads:
@@ -458,25 +488,8 @@ def _finalize_document_grouping(repo, project_id, engine, contexts, metrics=None
                     )
                     groups_created += 1
 
-    existing_imgs_by_id = (
-        {row["id"]: row for row in repo.list_project_images(project_id)}
-        if hasattr(repo, "list_project_images")
-        else {}
-    )
-    fallback_source_map = None
     association_updates = []
-    for image in final_images:
-        existing_id = getattr(image, "image_id", None)
-        if not existing_id:
-            if fallback_source_map is None and hasattr(repo, "list_image_asset_source_keys"):
-                fallback_source_map = repo.list_image_asset_source_keys(project_id)
-            if fallback_source_map is not None:
-                existing_id = fallback_source_map.get((int(image.page_number), int(image.xref), int(image.placement_index)))
-            else:
-                existing = repo.find_image_asset_by_source(project_id, image.page_number, image.xref, image.placement_index)
-                existing_id = existing["id"] if existing else None
-        if not existing_id:
-            continue
+    for image, existing_id in resolved_final_images:
         existing_row = existing_imgs_by_id.get(existing_id) or {}
         editor_modified = bool(
             existing_row

@@ -168,6 +168,9 @@
         </div>
       </div>
 
+      <!-- Non-blocking workspace status/notification banner -->
+      <div id="rwToastBanner" class="alert-box" role="status" aria-live="polite" style="display: none; margin: 12px 0; padding: 10px 14px; border-radius: 8px; font-size: 14px;"></div>
+
       <!-- Main Review Body: Large Preview & Editorial Details -->
       <div class="rw-body-grid">
         <!-- Left: Prominent Extracted-Image Preview with Focus/Zoom button -->
@@ -181,6 +184,9 @@
                 🔍 Focus Preview
               </button>
               <span id="rwDimensionsText" class="rw-dims-label">Format: PNG</span>
+              <button id="rwDeleteImageBtn" class="btn-secondary btn-sm" type="button" title="Delete this image permanently" style="color: #f87171; border-color: rgba(248, 113, 113, 0.4); margin-left: auto;">
+                🗑️ Delete Image
+              </button>
             </div>
           </div>
 
@@ -533,6 +539,40 @@
 
       <div id="figureGroupsBody" class="figure-groups-body">
         <p class="text-muted" style="text-align: center; padding: 24px;">No multi-image figure groups in this project.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Permanent Image Deletion Confirmation Modal -->
+  <div id="deleteImageModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="deleteImageModalTitle" style="display: none;">
+    <div class="modal-dialog" style="max-width: 520px;">
+      <div class="modal-header">
+        <div class="modal-title-wrap">
+          <h3 id="deleteImageModalTitle" style="color: #f87171;">Delete this image permanently?</h3>
+          <p id="deleteImageModalSubtitle">This action cannot be undone.</p>
+        </div>
+        <button id="deleteImageCloseBtn" class="modal-close-btn" type="button" aria-label="Close dialog">✕</button>
+      </div>
+      <div class="modal-body" style="display: flex; flex-direction: column; gap: 14px;">
+        <p style="margin: 0; line-height: 1.5;">
+          This will permanently delete the extracted image and its associated alt-text versions and image-specific data. This action cannot be undone.
+        </p>
+        <div style="display: flex; gap: 12px; align-items: flex-start; padding: 12px; border-radius: 8px; background: rgba(15, 23, 42, 0.5); border: 1px solid rgba(148, 163, 184, 0.25);">
+          <img id="deleteImageThumb" src="" alt="Image to delete preview" style="width: 88px; height: 88px; object-fit: contain; border-radius: 6px; background: #0f172a; flex-shrink: 0;" />
+          <div style="min-width: 0; flex: 1;">
+            <div style="font-weight: 600; margin-bottom: 4px;" id="deleteImageFilename">image.png</div>
+            <div style="font-size: 13px; color: #94a3b8; margin-bottom: 6px;" id="deleteImagePage">Page 1</div>
+            <div style="font-size: 13px; color: #cbd5e1; word-break: break-word;" id="deleteImageCaption">(No caption detected)</div>
+          </div>
+        </div>
+        <div id="deleteImageError" class="ai-error-box" style="display: none;"></div>
+      </div>
+      <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 10px;">
+        <button id="deleteImageCancelBtn" class="btn-secondary" type="button">Cancel</button>
+        <button id="deleteImageConfirmBtn" class="btn-primary" type="button" style="background: #dc2626; border-color: #dc2626;">
+          <span id="deleteImageSpinner" style="display: none;">⏳</span>
+          <span>Delete Image Permanently</span>
+        </button>
       </div>
     </div>
   </div>

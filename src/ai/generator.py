@@ -134,7 +134,10 @@ class AltTextGenerator:
         active_prompt_id = None
         resolved_system_prompt = system_prompt_override
         if not resolved_system_prompt and hasattr(self.repo, "get_active_user_system_prompt"):
-            eff_uid = user_id or project.get("owner_id")
+            eff_uid = user_id
+            if not eff_uid and hasattr(self.repo, "get_project"):
+                proj_row = self.repo.get_project(project_id)
+                eff_uid = proj_row.get("owner_id") if proj_row else None
             if eff_uid:
                 active_sys = self.repo.get_active_user_system_prompt(eff_uid)
                 if active_sys:
@@ -215,6 +218,10 @@ class AltTextGenerator:
             tokens = result.token_usage
             in_tok = tokens.input_tokens if tokens else 0
             out_tok = tokens.output_tokens if tokens else 0
+
+            # Guard against concurrent image deletion while provider request was in flight
+            if not self.repo.get_image_asset(image_id):
+                raise ValueError(f"Image asset '{image_id}' does not exist or was deleted.")
 
             # Record in in-memory tracker & database ledger
             self.budget_tracker.record_usage(in_tok, out_tok, result.estimated_cost_usd)

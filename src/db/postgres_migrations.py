@@ -496,4 +496,42 @@ def apply_migrations(db: PostgresConnection) -> int:
         _record_version(db, 16)
         current_version = 16
 
+    # Migration 17: Tombstones for permanently deleted extracted images
+    if current_version < 17:
+        with db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS deleted_image_tombstones (
+                        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                        page_number INTEGER NOT NULL,
+                        xref INTEGER NOT NULL,
+                        placement_index INTEGER NOT NULL,
+                        deleted_image_id TEXT NOT NULL,
+                        deleted_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (project_id, page_number, xref, placement_index)
+                    );
+                    """
+                )
+        _record_version(db, 17)
+        current_version = 17
+
+    # Migration 18: Scope deleted_image_tombstones by source_checksum
+    if current_version < 18:
+        with db.session() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "ALTER TABLE deleted_image_tombstones ADD COLUMN IF NOT EXISTS source_checksum TEXT NOT NULL DEFAULT '';"
+                )
+                cur.execute(
+                    """
+                    UPDATE deleted_image_tombstones d
+                    SET source_checksum = COALESCE(p.source_checksum, '')
+                    FROM projects p
+                    WHERE p.id = d.project_id AND d.source_checksum = '';
+                    """
+                )
+        _record_version(db, 18)
+        current_version = 18
+
     return current_version
